@@ -103,6 +103,10 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
+
 // Trace buffer size constants (GGML_XDNA_TRACE_SIZE validation bounds)
 #define XDNA_TRACE_BUF_SIZE_DEFAULT  8192
 #define XDNA_TRACE_BUF_SIZE_MIN      4096
@@ -156,9 +160,12 @@ struct ggml_backend_xdna_context {
         std::vector<uint32_t>            instr_data;
         xrt::bo                          bo_instr;
         xrt::bo                          bo_b, bo_c, bo_tmp, bo_trace;
+        int8_t *                         mapped_b = nullptr;
+        int32_t *                        mapped_c = nullptr;
         int64_t tile_m = 32;
         int64_t tile_k = 0;   // 0 = slot disabled
         int64_t tile_n = 32;
+        bool    b_col_major = false; // kernel consumes B as column-major [K,N]
         bool    ready  = false;
         int64_t trace_buf_size = 4;  // bytes; enlarged when GGML_XDNA_TRACE=1
 
@@ -170,6 +177,10 @@ struct ggml_backend_xdna_context {
 
     // Minimum M*N*K to bother sending to the NPU.
     int64_t min_batch = 32768;
+
+    // Minimum useful fraction of the selected fixed AIE MxN tile, in percent.
+    // Avoids offloading shapes that spend most AIE cycles computing zero padding.
+    int64_t min_tile_util_pct = 50;
 
     // Activation batch range to offload to NPU [min_n, max_n].
     // Set min_n=1, max_n=1 for NPU-decode-only mode (Vulkan handles prefill).
@@ -242,6 +253,8 @@ struct ggml_backend_xdna_context {
         double weight_bo_sync_ms = 0.0;
         double b_memcpy_ms = 0.0;
         double b_sync_ms = 0.0;
+        double activation_pack_ms = 0.0;
+        double kernel_submit_ms = 0.0;
         double kernel_wait_ms = 0.0;
         double c_sync_ms = 0.0;
         double c_memcpy_ms = 0.0;
@@ -266,7 +279,9 @@ struct ggml_backend_xdna_context {
         slots[0].tile_m = xdna_env_int("GGML_XDNA_TILE_M", 32, 131072);
         slots[0].tile_k = xdna_env_int("GGML_XDNA_TILE_K", 32, 131072);
         slots[0].tile_n = xdna_env_int("GGML_XDNA_TILE_N", 32, 131072);
+        slots[0].b_col_major = xdna_env_bool("GGML_XDNA_B_COL_MAJ", false);
         min_batch       = xdna_env_int("GGML_XDNA_MIN_BATCH", 32768, INT64_MAX);
+        min_tile_util_pct = xdna_env_int("GGML_XDNA_MIN_TILE_UTIL_PCT", 50, 100);
         min_n           = xdna_env_int("GGML_XDNA_MIN_N",     2,     131072);
         max_n           = xdna_env_int("GGML_XDNA_MAX_N",     131072, INT64_MAX);
         timeout_ms      = xdna_env_int("GGML_XDNA_TIMEOUT_MS", 5000, INT64_MAX);
@@ -358,9 +373,10 @@ static bool dispatch_tile(ggml_backend_xdna_context * ctx,
     using xdna_clock = std::chrono::steady_clock;
     auto phase_t0 = xdna_clock::now();
     // B is constant across all output-M tiles for a given activation N tile.
-    // Upload it once before the first M tile, then reuse the slot BO.
-    if (upload_b) {
-        std::memcpy(bo_b.map<int8_t *>(), b_tile, (size_t)tk * tn * sizeof(int8_t));
+    // Upload it once before the first M tile, then reuse the slot BO. A null
+    // b_tile means the caller already packed directly into the mapped BO.
+    if (upload_b && b_tile) {
+        std::memcpy(s.mapped_b, b_tile, (size_t)tk * tn * sizeof(int8_t));
     }
     auto phase_t1 = xdna_clock::now();
     if (upload_b) {
@@ -369,9 +385,11 @@ static bool dispatch_tile(ggml_backend_xdna_context * ctx,
     auto phase_t2 = xdna_clock::now();
 
     constexpr unsigned int opcode = 3;
+    auto submit_t0 = xdna_clock::now();
     auto run = kern(opcode, instr,
                     static_cast<uint32_t>(instr_data.size()), // safe: load_instr_file enforces 4 MB / 4 = 1M word limit
                     bo_a_staged, bo_b, bo_c, bo_tmp, bo_trace);
+    auto submit_t1 = xdna_clock::now();
     // env_int enforces val > 0, so timeout_ms is always >= 1 after construction.
     const ert_cmd_state run_state = run.wait(std::chrono::milliseconds(ctx->timeout_ms));
     auto phase_t3 = xdna_clock::now();
@@ -379,7 +397,8 @@ static bool dispatch_tile(ggml_backend_xdna_context * ctx,
         ctx->profile.tiles++;
         ctx->profile.b_memcpy_ms += std::chrono::duration<double, std::milli>(phase_t1 - phase_t0).count();
         ctx->profile.b_sync_ms += std::chrono::duration<double, std::milli>(phase_t2 - phase_t1).count();
-        ctx->profile.kernel_wait_ms += std::chrono::duration<double, std::milli>(phase_t3 - phase_t2).count();
+        ctx->profile.kernel_submit_ms += std::chrono::duration<double, std::milli>(submit_t1 - submit_t0).count();
+        ctx->profile.kernel_wait_ms += std::chrono::duration<double, std::milli>(phase_t3 - submit_t1).count();
     }
     if (run_state != ERT_CMD_STATE_COMPLETED) {
         GGML_LOG_ERROR("ggml_xdna: NPU kernel dispatch failed (state=%d) — "
@@ -395,7 +414,9 @@ static bool dispatch_tile(ggml_backend_xdna_context * ctx,
     bo_c.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     auto phase_t5 = xdna_clock::now();
     // kernel always fully overwrites bo_c (never accumulates); safe to read directly.
-    std::memcpy(c_tile, bo_c.map<const int32_t *>(), (size_t)tm * tn * sizeof(int32_t));
+    if (c_tile) {
+        std::memcpy(c_tile, s.mapped_c, (size_t)tm * tn * sizeof(int32_t));
+    }
     auto phase_t6 = xdna_clock::now();
     if (ctx->profile_enabled) {
         ctx->profile.c_sync_ms += std::chrono::duration<double, std::milli>(phase_t5 - phase_t4).count();
@@ -446,6 +467,186 @@ static bool dispatch_tile(ggml_backend_xdna_context * ctx,
     }
 
     return true;
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("avx512f,avx512bw,avx512dq")))
+static void quant_f32_to_int8_avx512(const float * src, int8_t * dst,
+                                     int64_t rows, int64_t cols, float * scales) {
+    constexpr float kQuantZeroThreshold = 1e-8f;
+    const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
+    const __m512i inf_bits = _mm512_set1_epi32(0x7f800000);
+
+#pragma omp parallel for schedule(static) if(rows >= 8 && cols >= 1024)
+    for (int64_t r = 0; r < rows; ++r) {
+        const float * row_src = src + r * cols;
+        int8_t * row_dst = dst + r * cols;
+        __m512 vmax = _mm512_setzero_ps();
+        int64_t i = 0;
+        for (; i + 16 <= cols; i += 16) {
+            const __m512 v = _mm512_loadu_ps(row_src + i);
+            const __m512i absi = _mm512_and_epi32(_mm512_castps_si512(v), abs_mask);
+            const __mmask16 finite = _mm512_cmp_epu32_mask(absi, inf_bits, _MM_CMPINT_LT);
+            const __m512 av = _mm512_maskz_mov_ps(finite, _mm512_castsi512_ps(absi));
+            vmax = _mm512_max_ps(vmax, av);
+        }
+        float max_abs = _mm512_reduce_max_ps(vmax);
+        for (; i < cols; ++i) {
+            const float v = row_src[i];
+            if (std::isfinite(v)) { max_abs = std::max(max_abs, std::fabs(v)); }
+        }
+        if (max_abs < kQuantZeroThreshold) {
+            std::memset(row_dst, 0, (size_t) cols);
+            scales[r] = 0.0f;
+            continue;
+        }
+        const float scale = max_abs / 127.0f;
+        const float inv_scale = 127.0f / max_abs;
+        scales[r] = scale;
+        const __m512 vmul = _mm512_set1_ps(inv_scale);
+        i = 0;
+        for (; i + 16 <= cols; i += 16) {
+            __m512 v = _mm512_loadu_ps(row_src + i);
+            const __m512i absi = _mm512_and_epi32(_mm512_castps_si512(v), abs_mask);
+            const __mmask16 finite = _mm512_cmp_epu32_mask(absi, inf_bits, _MM_CMPINT_LT);
+            v = _mm512_maskz_mov_ps(finite, v);
+            const __m512 qf = _mm512_mul_ps(v, vmul);
+            const __m512i qi = _mm512_cvtps_epi32(qf);
+            const __m128i q8 = _mm512_cvtsepi32_epi8(qi);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(row_dst + i), q8);
+        }
+        for (; i < cols; ++i) {
+            const float raw = row_src[i];
+            const float v = std::isfinite(raw) ? raw : 0.0f;
+            const int32_t q = (int32_t) std::round(v * inv_scale);
+            row_dst[i] = (int8_t) std::clamp(q, -127, 127);
+        }
+    }
+}
+#endif
+
+static void quant_f32_to_int8_xdna(const float * src, int8_t * dst,
+                                    int64_t rows, int64_t cols, float * scales) {
+#if defined(__x86_64__) || defined(__i386__)
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512dq")) {
+        quant_f32_to_int8_avx512(src, dst, rows, cols, scales);
+        return;
+    }
+#endif
+    quant_f32_to_int8(src, dst, rows, cols, scales);
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("avx512f,avx512dq")))
+static void scatter_dequant_avx512(const int32_t * c, int64_t tn,
+                                   float * out_col, const float * sa,
+                                   float sb, int64_t valid_m) {
+    const __m512 vsb = _mm512_set1_ps(sb);
+    const __m512i lanes = _mm512_setr_epi32(
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m512i stride = _mm512_set1_epi32((int) tn);
+    const __m512i offsets = _mm512_mullo_epi32(lanes, stride);
+    int64_t mi = 0;
+    for (; mi + 16 <= valid_m; mi += 16) {
+        const __m512i ci = _mm512_i32gather_epi32(offsets, c + mi * tn, 4);
+        const __m512 cf = _mm512_cvtepi32_ps(ci);
+        const __m512 va = _mm512_loadu_ps(sa + mi);
+        const __m512 y = _mm512_mul_ps(_mm512_mul_ps(cf, va), vsb);
+        _mm512_storeu_ps(out_col + mi, y);
+    }
+    for (; mi < valid_m; ++mi) {
+        out_col[mi] = (float)c[mi * tn] * sa[mi] * sb;
+    }
+}
+#endif
+
+static void scatter_dequant_xdna(const int32_t * c, int64_t tn,
+                                 float * out_col, const float * sa,
+                                 float sb, int64_t valid_m) {
+#if defined(__x86_64__) || defined(__i386__)
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq")) {
+        scatter_dequant_avx512(c, tn, out_col, sa, sb, valid_m);
+        return;
+    }
+#endif
+    for (int64_t mi = 0; mi < valid_m; ++mi) {
+        out_col[mi] = (float)c[mi * tn] * sa[mi] * sb;
+    }
+}
+
+// Quantise an F32 activation tile and transpose it directly into the mapped
+// XRT B buffer. This removes the full fp32 copy, full int8 intermediate, and
+// separate transpose pass from the steady-state path.
+static void quant_pack_f32_activation_tile(const struct ggml_tensor * src,
+                                           int64_t n0, int64_t valid_n,
+                                           int64_t K, int64_t tn,
+                                           int8_t * dst, float * scales) {
+    GGML_ASSERT(src->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst != nullptr);
+    constexpr float kQuantZeroThreshold = 1e-8f;
+
+    if (valid_n < tn) {
+        std::memset(dst, 0, (size_t) K * tn * sizeof(int8_t));
+    }
+
+    // Pass 1: one symmetric scale per activation row.
+#pragma omp parallel for schedule(static) if(valid_n >= 8 && K >= 1024)
+    for (int64_t ni = 0; ni < valid_n; ++ni) {
+        const int64_t global_n = n0 + ni;
+        const float * row = reinterpret_cast<const float *>(
+            static_cast<const uint8_t *>(src->data) + global_n * src->nb[1]);
+        float max_abs = 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+            const float v = row[k];
+            if (std::isfinite(v)) {
+                max_abs = std::max(max_abs, std::fabs(v));
+            }
+        }
+        scales[global_n] = max_abs < kQuantZeroThreshold ? 0.0f : max_abs / 127.0f;
+    }
+
+    // Pass 2: quantise cache-sized source blocks, then transpose each block from
+    // L1 into the AIE [K, tn] B layout. 32x128 int8 = 4 KiB per worker.
+    constexpr int64_t kKBlock = 128;
+    constexpr int64_t kNBlock = 32;
+    const int64_t n_k_blocks = (K + kKBlock - 1) / kKBlock;
+    const int64_t n_n_blocks = (valid_n + kNBlock - 1) / kNBlock;
+    const int64_t n_blocks = n_k_blocks * n_n_blocks;
+
+#pragma omp parallel for schedule(static) if(valid_n * K >= (1 << 18))
+    for (int64_t bi = 0; bi < n_blocks; ++bi) {
+        const int64_t kb = bi / n_n_blocks;
+        const int64_t nb = bi - kb * n_n_blocks;
+        const int64_t k0 = kb * kKBlock;
+        const int64_t nb0 = nb * kNBlock;
+        const int64_t k_len = std::min<int64_t>(kKBlock, K - k0);
+        const int64_t n_len = std::min<int64_t>(kNBlock, valid_n - nb0);
+        alignas(64) int8_t tmp[kNBlock * kKBlock];
+
+        for (int64_t ni = 0; ni < n_len; ++ni) {
+            const int64_t global_n = n0 + nb0 + ni;
+            const float * row = reinterpret_cast<const float *>(
+                static_cast<const uint8_t *>(src->data) + global_n * src->nb[1]);
+            const float scale = scales[global_n];
+            const float inv_scale = scale > 0.0f ? 1.0f / scale : 0.0f;
+            int8_t * qrow = tmp + ni * kKBlock;
+            for (int64_t kk = 0; kk < k_len; ++kk) {
+                const float raw = row[k0 + kk];
+                const float v = std::isfinite(raw) ? raw : 0.0f;
+                const int32_t q = scale > 0.0f
+                    ? static_cast<int32_t>(std::round(v * inv_scale)) : 0;
+                qrow[kk] = static_cast<int8_t>(std::clamp(q, -127, 127));
+            }
+        }
+
+        for (int64_t kk = 0; kk < k_len; ++kk) {
+            int8_t * out = dst + (k0 + kk) * tn + nb0;
+            for (int64_t ni = 0; ni < n_len; ++ni) {
+                out[ni] = tmp[ni * kKBlock + kk];
+            }
+        }
+    }
 }
 
 // Direct Q2_0 -> symmetric per-row int8 conversion.  This is mathematically
@@ -709,35 +910,9 @@ static bool ggml_backend_xdna_mul_mat(ggml_backend_xdna_context * ctx,
         }
     }
 
-    // --- Dequantise src1 (activations) to F32 — changes every token, not cached ---
-    const auto act_copy_t0 = xdna_clock::now();
-    ctx->fp32_buf.resize(N * K);
-    if (src1->type == GGML_TYPE_F32) {
-        for (int64_t n = 0; n < N; n++) {
-            std::memcpy(ctx->fp32_buf.data() + n * K,
-                        (const char *) src1->data + n * nb11,
-                        K * sizeof(float));
-        }
-    } else {
-        const auto * tt = ggml_get_type_traits(src1->type);
-        for (int64_t n = 0; n < N; n++) {
-            tt->to_float((const char *) src1->data + n * nb11,
-                         ctx->fp32_buf.data() + n * K, K);
-        }
-    }
-    const auto act_copy_t1 = xdna_clock::now();
-    if (ctx->profile_enabled) {
-        ctx->profile.activation_copy_ms += std::chrono::duration<double, std::milli>(act_copy_t1 - act_copy_t0).count();
-    }
-    // Quantise activation matrix to int8 with per-row scales.
-    const auto act_quant_t0 = xdna_clock::now();
-    ctx->quant_b.resize(N * K);
+    // Activations are F32 (enforced by supports_op). Quantise each N tile
+    // directly into the mapped XRT B buffer below; no full N*K intermediates.
     ctx->scales_b.resize(N);
-    quant_f32_to_int8(ctx->fp32_buf.data(), ctx->quant_b.data(), N, K, ctx->scales_b.data());
-    const auto act_quant_t1 = xdna_clock::now();
-    if (ctx->profile_enabled) {
-        ctx->profile.activation_quant_ms += std::chrono::duration<double, std::milli>(act_quant_t1 - act_quant_t0).count();
-    }
 
     // --- Tile buffers (reuse context-resident vectors to avoid per-call heap churn) ---
     // tile_k == K (exact, enforced by supports_op); AIE accumulates over K internally.
@@ -760,24 +935,24 @@ static bool ggml_backend_xdna_mul_mat(ggml_backend_xdna_context * ctx,
     // than once per (m0, n0) pair — avoids redundant K×tn transpose work when
     // M > tile_m (e.g. gate/up_proj with M=14336 has 7 m0 tiles but 1 n0 tile).
     for (int64_t n0 = 0; n0 < N; n0 += tn) {
-        const auto b_pack_t0 = xdna_clock::now();
-        // Fill tile_b from quant_b[n0:n0+tn, 0:K] transposed to [K, tn].
-        // quant_b is [N, K]; kernel expects B in [K, N] layout.
-        // Zero-fill partial tiles only; full tiles (n0+tn <= N) have all tn columns
-        // written by the loop below, so pre-clearing would be redundant.
-        if ((n0 + tn) > N) { std::fill(ctx->tile_b.begin(), ctx->tile_b.end(), 0); }
         const int64_t valid_n = std::min(tn, N - n0);
-#pragma omp parallel for schedule(static) if(tk * valid_n >= (1 << 18))
-        for (int64_t ki = 0; ki < tk; ki++) {
-            for (int64_t ni = 0; ni < valid_n; ni++) {
-                ctx->tile_b[ki * tn + ni] =
-                    ctx->quant_b[(n0 + ni) * K + ki];
+        const auto act_pack_t0 = xdna_clock::now();
+        if (sl.b_col_major) {
+            // ggml stores activations as N contiguous rows of K floats. That is
+            // exactly column-major storage for the kernel's conceptual B[K,N],
+            // so quantise directly into the mapped BO with no transpose.
+            const float * src_rows = reinterpret_cast<const float *>(src1->data) + n0 * K;
+            quant_f32_to_int8_xdna(src_rows, sl.mapped_b, valid_n, K, ctx->scales_b.data() + n0);
+            if (valid_n < tn) {
+                std::memset(sl.mapped_b + valid_n * K, 0, (size_t)(tn - valid_n) * K);
             }
+        } else {
+            quant_pack_f32_activation_tile(src1, n0, valid_n, K, tn,
+                                           sl.mapped_b, ctx->scales_b.data());
         }
-
-        const auto b_pack_t1 = xdna_clock::now();
+        const auto act_pack_t1 = xdna_clock::now();
         if (ctx->profile_enabled) {
-            ctx->profile.b_pack_ms += std::chrono::duration<double, std::milli>(b_pack_t1 - b_pack_t0).count();
+            ctx->profile.activation_pack_ms += std::chrono::duration<double, std::milli>(act_pack_t1 - act_pack_t0).count();
         }
 
         for (int64_t m0 = 0; m0 < M; m0 += tm) {
@@ -787,7 +962,7 @@ static bool ggml_backend_xdna_mul_mat(ggml_backend_xdna_context * ctx,
             auto it = entry.tile_bos.find(tile_key);
             GGML_ASSERT(it != entry.tile_bos.end() && "weight arena should be staged before dispatch");
 
-            if (!dispatch_tile(ctx, it->second, ctx->tile_b.data(), ctx->tile_c.data(), slot_idx, m0 == 0)) {
+            if (!dispatch_tile(ctx, it->second, nullptr, nullptr, slot_idx, m0 == 0)) {
                 return false;
             }
 
@@ -796,14 +971,12 @@ static bool ggml_backend_xdna_mul_mat(ggml_backend_xdna_context * ctx,
             const auto scatter_t0 = xdna_clock::now();
             const int64_t valid_m = std::min(tm, M - m0);
             const int64_t valid_n_scatter = std::min(tn, N - n0);
+            const int32_t * c = ctx->slots[slot_idx].mapped_c;
 #pragma omp parallel for schedule(static) if(valid_m * valid_n_scatter >= (1 << 17))
             for (int64_t ni = 0; ni < valid_n_scatter; ni++) {
                 const float sb = ctx->scales_b[n0 + ni];
                 float * out_col = out + (n0 + ni) * M + m0;
-                for (int64_t mi = 0; mi < valid_m; mi++) {
-                    out_col[mi] = static_cast<float>(ctx->tile_c[mi * tn + ni])
-                        * sa[m0 + mi] * sb;
-                }
+                scatter_dequant_xdna(c + ni, tn, out_col, sa + m0, sb, valid_m);
             }
             const auto scatter_t1 = xdna_clock::now();
             if (ctx->profile_enabled) {
@@ -839,19 +1012,20 @@ static bool ggml_backend_xdna_mul_mat(ggml_backend_xdna_context * ctx,
         if ((ctx->profile.calls % (uint64_t)ctx->profile_every) == 0) {
             const auto & p = ctx->profile;
             const double accounted = p.weight_prepare_ms + p.activation_copy_ms + p.activation_quant_ms +
-                p.b_pack_ms + p.weight_stage_ms + p.b_memcpy_ms + p.b_sync_ms + p.kernel_wait_ms +
-                p.c_sync_ms + p.c_memcpy_ms + p.scatter_ms;
+                p.b_pack_ms + p.activation_pack_ms + p.weight_stage_ms + p.b_memcpy_ms + p.b_sync_ms +
+                p.kernel_submit_ms + p.kernel_wait_ms + p.c_sync_ms + p.c_memcpy_ms + p.scatter_ms;
             std::fprintf(stderr,
                 "ggml_xdna profile: calls=%llu tiles=%llu misses=%llu total=%.3f ms accounted=%.1f%% "
-                "weight=%.3f act_copy=%.3f act_quant=%.3f b_pack=%.3f w_stage=%.3f "
+                "weight=%.3f act_copy=%.3f act_quant=%.3f b_pack=%.3f act_pack=%.3f w_stage=%.3f "
                 "[pack=%.3f alloc=%.3f copy=%.3f sync=%.3f] "
-                "b_memcpy=%.3f b_sync=%.3f kernel=%.3f c_sync=%.3f c_memcpy=%.3f scatter=%.3f ms\n",
+                "b_memcpy=%.3f b_sync=%.3f submit=%.3f wait=%.3f c_sync=%.3f c_memcpy=%.3f scatter=%.3f ms\n",
                 (unsigned long long)p.calls, (unsigned long long)p.tiles,
                 (unsigned long long)p.weight_cache_misses, p.total_ms,
                 p.total_ms > 0.0 ? 100.0 * accounted / p.total_ms : 0.0,
                 p.weight_prepare_ms, p.activation_copy_ms, p.activation_quant_ms, p.b_pack_ms,
-                p.weight_stage_ms, p.weight_tile_pack_ms, p.weight_bo_alloc_ms, p.weight_bo_memcpy_ms, p.weight_bo_sync_ms,
-                p.b_memcpy_ms, p.b_sync_ms, p.kernel_wait_ms, p.c_sync_ms, p.c_memcpy_ms, p.scatter_ms);
+                p.activation_pack_ms, p.weight_stage_ms, p.weight_tile_pack_ms, p.weight_bo_alloc_ms, p.weight_bo_memcpy_ms, p.weight_bo_sync_ms,
+                p.b_memcpy_ms, p.b_sync_ms, p.kernel_submit_ms, p.kernel_wait_ms,
+                p.c_sync_ms, p.c_memcpy_ms, p.scatter_ms);
         }
     }
 
@@ -1008,8 +1182,19 @@ static bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t       dev,
             // The xclbin is compiled for a fixed K dimension.
             // K-accumulation is handled internally by the AIE; we only dispatch
             // matrices whose K exactly matches one of the loaded xclbins.
-            if (ctx->find_slot(K, N) < 0) { return false; }
+            const int slot_idx = ctx->find_slot(K, N);
+            if (slot_idx < 0) { return false; }
             if ((double)M * N * K < (double)ctx->min_batch) { return false; }
+
+            // Fixed AIE kernels zero-pad M/N to whole tiles. Reject badly matched
+            // shapes so the CPU can handle them instead of burning NPU cycles on
+            // padding (e.g. M=256 on a tile_m=2048 kernel is only 12.5% useful).
+            const auto & slot = ctx->slots[slot_idx];
+            const int64_t tiled_m = ((M + slot.tile_m - 1) / slot.tile_m) * slot.tile_m;
+            const int64_t tiled_n = ((N + slot.tile_n - 1) / slot.tile_n) * slot.tile_n;
+            const double util_pct = 100.0 * (double) M * (double) N /
+                                    ((double) tiled_m * (double) tiled_n);
+            if (util_pct < (double) ctx->min_tile_util_pct) { return false; }
             if (N < ctx->min_n) { return false; }
             if (N > ctx->max_n) { return false; }
 
@@ -1097,6 +1282,8 @@ static bool try_init_context(ggml_backend_xdna_context * ctx) {
                              xrt::bo::flags::host_only, kern.group_id(4));
         sl.bo_c   = xrt::bo(ctx->device, (size_t)sl.tile_m * sl.tile_n * sizeof(int32_t),
                              xrt::bo::flags::host_only, kern.group_id(5));
+        sl.mapped_b = sl.bo_b.map<int8_t *>();
+        sl.mapped_c = sl.bo_c.map<int32_t *>();
         sl.bo_tmp = xrt::bo(ctx->device, 4, xrt::bo::flags::host_only, kern.group_id(6));
 
         // bo_trace: 4 bytes (placeholder) when trace disabled; enlarged when enabled.
@@ -1122,9 +1309,10 @@ static bool try_init_context(ggml_backend_xdna_context * ctx) {
         }
 
         sl.ready = true;
-        GGML_LOG_INFO("ggml_xdna: slot %d ready — tile %lld×%lld×%lld\n",
+        GGML_LOG_INFO("ggml_xdna: slot %d ready — tile %lld×%lld×%lld, B=%s-major\n",
                       slot_num,
-                      (long long)sl.tile_m, (long long)sl.tile_k, (long long)sl.tile_n);
+                      (long long)sl.tile_m, (long long)sl.tile_k, (long long)sl.tile_n,
+                      sl.b_col_major ? "column" : "row");
     };
 
     ctx->device = xrt::device(0);
@@ -1160,6 +1348,7 @@ static bool try_init_context(ggml_backend_xdna_context * ctx) {
     }
 
     // --- Slot 0 (primary) ---
+    ctx->slots[0].b_col_major = xdna_env_bool("GGML_XDNA_B_COL_MAJ", ctx->slots[0].b_col_major);
     init_slot(ctx->slots[0],
               resolve_path(xclbin_path, "GGML_XDNA_XCLBIN_PATH"),
               resolve_path(instr_path,  "GGML_XDNA_INSTR_PATH"),
@@ -1192,6 +1381,11 @@ static bool try_init_context(ggml_backend_xdna_context * ctx) {
         "GGML_XDNA_TILE_N5", "GGML_XDNA_TILE_N6", "GGML_XDNA_TILE_N7",
         "GGML_XDNA_TILE_N8"
     };
+    static const char * const b_col_major_vars[] = {
+        "GGML_XDNA_B_COL_MAJ2", "GGML_XDNA_B_COL_MAJ3", "GGML_XDNA_B_COL_MAJ4",
+        "GGML_XDNA_B_COL_MAJ5", "GGML_XDNA_B_COL_MAJ6", "GGML_XDNA_B_COL_MAJ7",
+        "GGML_XDNA_B_COL_MAJ8"
+    };
 
     for (int i = 0; i < ggml_backend_xdna_context::MAX_SLOTS - 1; i++) {
         const char * xp = std::getenv(xclbin_vars[i]);
@@ -1215,6 +1409,7 @@ static bool try_init_context(ggml_backend_xdna_context * ctx) {
         const char * nv = std::getenv(tile_n_vars[i]);
         if (mv) { sl.tile_m = xdna_env_int(tile_m_vars[i], 32, 131072); }
         if (nv) { sl.tile_n = xdna_env_int(tile_n_vars[i], 32, 131072); }
+        sl.b_col_major = xdna_env_bool(b_col_major_vars[i], false);
 
         try {
             init_slot(sl,
