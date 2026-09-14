@@ -340,7 +340,8 @@ static bool dispatch_tile(ggml_backend_xdna_context * ctx,
                           xrt::bo      & bo_a_staged,
                           const int8_t * b_tile,
                           int32_t      * c_tile,
-                          int           slot_idx) {
+                          int           slot_idx,
+                          bool          upload_b) {
     auto & s          = ctx->slots[slot_idx];
     auto & kern       = *s.kernel;
     auto & instr      = s.bo_instr;
@@ -356,11 +357,15 @@ static bool dispatch_tile(ggml_backend_xdna_context * ctx,
 
     using xdna_clock = std::chrono::steady_clock;
     auto phase_t0 = xdna_clock::now();
-    // bo_a_staged is pre-staged (memcpy + sync done once at cache-miss time).
-    // Only bo_b (activations) changes per token — copy and sync it here.
-    std::memcpy(bo_b.map<int8_t *>(), b_tile, (size_t)tk * tn * sizeof(int8_t));
+    // B is constant across all output-M tiles for a given activation N tile.
+    // Upload it once before the first M tile, then reuse the slot BO.
+    if (upload_b) {
+        std::memcpy(bo_b.map<int8_t *>(), b_tile, (size_t)tk * tn * sizeof(int8_t));
+    }
     auto phase_t1 = xdna_clock::now();
-    bo_b.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    if (upload_b) {
+        bo_b.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    }
     auto phase_t2 = xdna_clock::now();
 
     constexpr unsigned int opcode = 3;
@@ -763,7 +768,7 @@ static bool ggml_backend_xdna_mul_mat(ggml_backend_xdna_context * ctx,
             auto it = entry.tile_bos.find(tile_key);
             GGML_ASSERT(it != entry.tile_bos.end() && "weight arena should be staged before dispatch");
 
-            if (!dispatch_tile(ctx, it->second, ctx->tile_b.data(), ctx->tile_c.data(), slot_idx)) {
+            if (!dispatch_tile(ctx, it->second, ctx->tile_b.data(), ctx->tile_c.data(), slot_idx, m0 == 0)) {
                 return false;
             }
 
