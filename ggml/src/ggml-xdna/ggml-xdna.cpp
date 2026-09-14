@@ -574,16 +574,21 @@ static bool ggml_backend_xdna_mul_mat(ggml_backend_xdna_context * ctx,
         }
     }
     auto & entry = ctx->weight_cache[src0->data]; // inserts default-constructed entry on miss
-    if (entry.quant.empty()) {
-        if (ctx->profile_enabled) { ctx->profile.weight_cache_misses++; }
-        entry.quant.resize(M * K);
+    const bool direct_q2 = src0->type == GGML_TYPE_Q2_0;
+    // scales is the prepared marker. Q2_0 deliberately does not keep a duplicate
+    // expanded int8 copy: it is converted straight into the mapped XRT slab below.
+    if (entry.scales.empty()) {
+        if (ctx->profile_enabled) {
+            ctx->profile.weight_cache_misses++;
+            std::fprintf(stderr, "ggml_xdna profile: weight miss name=%s M=%lld K=%lld slot=%d type=%s\n",
+                         src0->name, (long long) M, (long long) K, slot_idx, ggml_type_name(src0->type));
+        }
         entry.scales.resize(M);
         entry.cached_m = M;
         entry.cached_k = K;
 
-        if (src0->type == GGML_TYPE_Q2_0) {
-            quant_q2_0_to_int8_direct(src0->data, nb01, entry.quant.data(), M, K, entry.scales.data());
-        } else {
+        if (!direct_q2) {
+            entry.quant.resize(M * K);
             ctx->fp32_buf.resize(M * K);
             if (src0->type == GGML_TYPE_F32) {
                 for (int64_t m = 0; m < M; m++) {
@@ -601,7 +606,7 @@ static bool ggml_backend_xdna_mul_mat(ggml_backend_xdna_context * ctx,
             quant_f32_to_int8(ctx->fp32_buf.data(), entry.quant.data(), M, K, entry.scales.data());
         }
     }
-    const int8_t * qa = entry.quant.data();
+    const int8_t * qa = entry.quant.empty() ? nullptr : entry.quant.data();
     const float  * sa = entry.scales.data();
     const auto weight_t1 = xdna_clock::now();
     if (ctx->profile_enabled) {
@@ -657,16 +662,30 @@ static bool ggml_backend_xdna_mul_mat(ggml_backend_xdna_context * ctx,
         GGML_ASSERT(slab && slab->bo && region_offset + region_bytes <= slab->capacity);
         int8_t * arena_ptr = slab->mapped + region_offset;
         const auto pack_t0 = xdna_clock::now();
-#pragma omp parallel for schedule(static) if(n_m_tiles * tm * tk >= (1 << 20))
-        for (int64_t ti = 0; ti < n_m_tiles; ++ti) {
-            const int64_t m0 = ti * tm;
-            int8_t * tile_dst = arena_ptr + (size_t) ti * tile_bytes;
-            const int64_t valid_m = std::min(tm, M - m0);
-            for (int64_t mi = 0; mi < valid_m; ++mi) {
-                std::memcpy(tile_dst + mi * tk, qa + (m0 + mi) * K, K);
+        if (direct_q2) {
+            // Valid rows are contiguous across M tiles; only the final tile has padding.
+            const auto direct_t0 = xdna_clock::now();
+            quant_q2_0_to_int8_direct(src0->data, nb01, arena_ptr, M, K, entry.scales.data());
+            const size_t valid_bytes = (size_t) M * K;
+            if (valid_bytes < region_bytes) {
+                std::memset(arena_ptr + valid_bytes, 0, region_bytes - valid_bytes);
             }
-            if (valid_m < tm) {
-                std::memset(tile_dst + valid_m * tk, 0, (size_t)(tm - valid_m) * tk);
+            const auto direct_t1 = xdna_clock::now();
+            GGML_UNUSED(direct_t0);
+            GGML_UNUSED(direct_t1);
+        } else {
+            GGML_ASSERT(qa != nullptr);
+#pragma omp parallel for schedule(static) if(n_m_tiles * tm * tk >= (1 << 20))
+            for (int64_t ti = 0; ti < n_m_tiles; ++ti) {
+                const int64_t m0 = ti * tm;
+                int8_t * tile_dst = arena_ptr + (size_t) ti * tile_bytes;
+                const int64_t valid_m = std::min(tm, M - m0);
+                for (int64_t mi = 0; mi < valid_m; ++mi) {
+                    std::memcpy(tile_dst + mi * tk, qa + (m0 + mi) * K, K);
+                }
+                if (valid_m < tm) {
+                    std::memset(tile_dst + valid_m * tk, 0, (size_t)(tm - valid_m) * tk);
+                }
             }
         }
         const auto pack_t1 = xdna_clock::now();
