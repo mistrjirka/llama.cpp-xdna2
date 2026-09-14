@@ -263,6 +263,13 @@ struct ggml_backend_xdna_context {
     bool    profile_enabled = false;
     int64_t profile_every   = 32;
 
+    // Graph-level trace for discovering fusion/reuse opportunities. Disabled by
+    // default; when enabled, only the first graph_trace_calls graph_compute calls
+    // are printed so long benchmarks do not produce unbounded logs.
+    bool     graph_trace       = false;
+    int64_t  graph_trace_calls = 1;
+    uint64_t graph_calls       = 0;
+
     // AIE trace capture (GGML_XDNA_TRACE*)
     bool        trace_enabled   = false;
     std::string trace_dir;
@@ -287,6 +294,8 @@ struct ggml_backend_xdna_context {
         timeout_ms      = xdna_env_int("GGML_XDNA_TIMEOUT_MS", 5000, INT64_MAX);
         profile_enabled = xdna_env_bool("GGML_XDNA_PROFILE", false);
         profile_every   = xdna_env_int("GGML_XDNA_PROFILE_EVERY", 32, INT64_MAX);
+        graph_trace       = xdna_env_bool("GGML_XDNA_GRAPH_TRACE", false);
+        graph_trace_calls = xdna_env_int("GGML_XDNA_GRAPH_TRACE_CALLS", 1, 1000000);
         weight_slab_bytes = (size_t) xdna_env_int("GGML_XDNA_WEIGHT_SLAB_MB", 512, 8192) * 1024ull * 1024ull;
     }
 
@@ -1058,10 +1067,38 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
 static enum ggml_status ggml_backend_xdna_graph_compute(ggml_backend_t     backend,
                                                          struct ggml_cgraph * cgraph) {
     auto * ctx = (ggml_backend_xdna_context *) backend->context;
+    const uint64_t graph_call = ctx->graph_calls++;
+    const bool trace_graph = ctx->graph_trace &&
+                             graph_call < (uint64_t) ctx->graph_trace_calls;
+    if (trace_graph) {
+        std::fprintf(stderr, "ggml_xdna graph[%llu]: nodes=%d\n",
+                     (unsigned long long) graph_call, cgraph->n_nodes);
+    }
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         struct ggml_tensor * node = cgraph->nodes[i];
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) { continue; }
+
+        if (trace_graph) {
+            const ggml_tensor * s0 = node->src[0];
+            const ggml_tensor * s1 = node->src[1];
+            std::fprintf(stderr,
+                         "ggml_xdna graph[%llu] node=%d op=%s name=%s "
+                         "ne=[%lld,%lld,%lld,%lld] "
+                         "src0=%s tensor=%p data=%p src1=%s tensor=%p data=%p",
+                         (unsigned long long) graph_call, i, ggml_op_desc(node), node->name,
+                         (long long) node->ne[0], (long long) node->ne[1],
+                         (long long) node->ne[2], (long long) node->ne[3],
+                         s0 ? s0->name : "-", (const void *) s0, s0 ? s0->data : nullptr,
+                         s1 ? s1->name : "-", (const void *) s1, s1 ? s1->data : nullptr);
+            if (node->op == GGML_OP_MUL_MAT && s0 && s1) {
+                std::fprintf(stderr, " M=%lld K=%lld N=%lld",
+                             (long long) s0->ne[1],
+                             (long long) s1->ne[0],
+                             (long long) s1->ne[1]);
+            }
+            std::fputc('\n', stderr);
+        }
 
         switch (node->op) {
             case GGML_OP_MUL_MAT:
